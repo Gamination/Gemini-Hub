@@ -38,7 +38,7 @@ Needs Windows with WebView2, Rust, WSL2 and Tailscale.
    .\tools\Start-Tools.ps1
    ```
 
-4. Build and open the hub:
+4. Build and open the hub (it also starts the tool server if that is down):
 
    ```powershell
    cargo run --release --manifest-path hub\Cargo.toml

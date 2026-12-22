@@ -8,7 +8,7 @@ mod chime;
 mod notify;
 
 use board::Command;
-use std::path::Path;
+use std::{net::TcpStream, os::windows::process::CommandExt, path::Path, process::Command as Process};
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
@@ -161,6 +161,27 @@ fn place(window: &Window, panes: &[Pane], css: f64, full: Option<usize>) {
             let _ = view.set_bounds(bounds(i, size.width, size.height, css, full == Some(i)));
             let _ = view.set_visible(pane.state == State::Awake && full.is_none_or(|f| f == i));
         }
+    }
+}
+
+/// Opens the tool server in its own minimised window if nothing answers on its
+/// public port, so closing the hub leaves it running.
+// ponytail: opening the hub while the server is still building starts a second
+// copy that fails to bind; add a lock file if that ever gets in the way.
+fn start_tools(exe_dir: &Path) {
+    let script = exe_dir.ancestors().nth(3).map(|root| root.join("tools").join("Start-Tools.ps1"));
+    let Some(script) = script.filter(|s| s.is_file()) else { return };
+    if TcpStream::connect(("127.0.0.1", 8083)).is_ok() {
+        return;
+    }
+    let started = Process::new("cmd.exe")
+        .args(["/c", "start", "Gemini Hub tools", "/min"])
+        .args(["powershell.exe", "-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .creation_flags(0x0800_0000) // no console for cmd itself
+        .spawn();
+    if let Err(e) = started {
+        eprintln!("could not start the tool server: {e}");
     }
 }
 
@@ -343,6 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proxy = event_loop.create_proxy();
     let events = event_loop.create_proxy();
     notify::register();
+    start_tools(&dir);
     board::serve(port, token, move |c| proxy.send_event(c).is_ok())?;
     std::fs::write(dir.join("board-url.txt"), &board_url)?;
     let window = WindowBuilder::new()
