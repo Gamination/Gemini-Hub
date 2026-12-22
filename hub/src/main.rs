@@ -8,7 +8,7 @@ mod chime;
 mod notify;
 
 use board::Command;
-use std::{net::TcpStream, os::windows::process::CommandExt, path::Path, process::Command as Process};
+use std::{net::TcpStream, os::windows::process::CommandExt, path::Path, process::Command as Process, time::Duration};
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
@@ -164,25 +164,49 @@ fn place(window: &Window, panes: &[Pane], css: f64, full: Option<usize>) {
     }
 }
 
-/// Opens the tool server in its own minimised window if nothing answers on its
-/// public port, so closing the hub leaves it running.
-// ponytail: opening the hub while the server is still building starts a second
-// copy that fails to bind; add a lock file if that ever gets in the way.
-fn start_tools(exe_dir: &Path) {
+fn log_hub(dir: &Path, message: &str) {
+    use std::io::Write;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        % 86_400;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("hub.log")) {
+        let _ = writeln!(file, "{:02}:{:02}:{:02}Z {message}", secs / 3600, (secs % 3600) / 60, secs % 60);
+    }
+}
+
+/// Opens the tool server in its own minimised window whenever nothing answers
+/// on its public port, so closing the hub leaves it running. Start-Tools.ps1
+/// lets only one copy run.
+fn keep_tools_running(exe_dir: &Path) {
     let script = exe_dir.ancestors().nth(3).map(|root| root.join("tools").join("Start-Tools.ps1"));
     let Some(script) = script.filter(|s| s.is_file()) else { return };
-    if TcpStream::connect(("127.0.0.1", 8083)).is_ok() {
-        return;
-    }
-    let started = Process::new("cmd.exe")
-        .args(["/c", "start", "Gemini Hub tools", "/min"])
-        .args(["powershell.exe", "-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(script)
-        .creation_flags(0x0800_0000) // no console for cmd itself
-        .spawn();
-    if let Err(e) = started {
-        eprintln!("could not start the tool server: {e}");
-    }
+    let dir = exe_dir.to_path_buf();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8083));
+    std::thread::spawn(move || loop {
+        if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err() {
+            // Try breaking away from any parent Job Object (e.g. a coding IDE) so
+            // restarting the parent does not kill the tool server.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+            let launch = |flags: u32| {
+                Process::new("cmd.exe")
+                    .args(["/c", "start", "Gemini Hub tools", "/min"])
+                    .args(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                    .arg(&script)
+                    .creation_flags(flags)
+                    .status()
+            };
+            let started = launch(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
+                .or_else(|_| launch(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP));
+            match started {
+                Ok(_) => log_hub(&dir, "port 8083 down; launched Start-Tools.ps1"),
+                Err(e) => log_hub(&dir, &format!("could not start the tool server: {e}")),
+            }
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    });
 }
 
 fn zoom_file(dir: &Path) -> std::path::PathBuf {
@@ -336,6 +360,19 @@ fn handle(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::current_exe()?.parent().ok_or("no exe folder")?.to_path_buf();
+    let log_dir = dir.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        log_hub(&log_dir, &format!("panic: {info}"));
+    }));
+    if let Err(e) = run(&dir) {
+        log_hub(&dir, &format!("fatal: {e}"));
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = dir.to_path_buf();
     let accounts = dir.join("accounts.txt");
     if !accounts.exists() {
         std::fs::write(&accounts, "account1\naccount2\naccount3\naccount4\naccount5\n")?;
@@ -364,7 +401,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proxy = event_loop.create_proxy();
     let events = event_loop.create_proxy();
     notify::register();
-    start_tools(&dir);
+    keep_tools_running(&dir);
     board::serve(port, token, move |c| proxy.send_event(c).is_ok())?;
     std::fs::write(dir.join("board-url.txt"), &board_url)?;
     let window = WindowBuilder::new()

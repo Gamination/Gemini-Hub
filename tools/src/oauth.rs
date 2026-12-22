@@ -46,15 +46,16 @@ struct Code {
 #[derive(Default)]
 struct Issued {
     codes: HashMap<String, Code>,
-    access: HashMap<String, Instant>,
-    /// Hash of each refresh token to its expiry (Unix seconds); kept on disk.
+    /// Hash of each token to its expiry (Unix seconds). Both are kept on disk, so
+    /// a restart does not sign the chats out.
+    access: HashMap<String, u64>,
     refresh: HashMap<String, u64>,
 }
 
 pub struct Auth {
     pub base: String,
     secrets: Secrets,
-    refresh_file: PathBuf,
+    dir: PathBuf,
     issued: Mutex<Issued>,
     /// Held while a wrong password waits, which caps the guessing rate.
     slow: tokio::sync::Mutex<()>,
@@ -102,16 +103,19 @@ impl Auth {
             }
             Err(e) => return Err(e.into()),
         };
-        let refresh_file = dir.join("oauth-refresh.json");
-        let refresh = std::fs::read(&refresh_file)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let saved = |name: &str| -> HashMap<String, u64> {
+            std::fs::read(dir.join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        };
+        let issued = Issued {
+            access: saved("oauth-access.json"),
+            refresh: saved("oauth-refresh.json"),
+            ..Issued::default()
+        };
         Ok(Self {
             base,
             secrets,
-            refresh_file,
-            issued: Mutex::new(Issued { refresh, ..Issued::default() }),
+            dir,
+            issued: Mutex::new(issued),
             slow: tokio::sync::Mutex::new(()),
         })
     }
@@ -119,15 +123,20 @@ impl Auth {
     pub fn accepts(&self, bearer: &str) -> bool {
         self.issued
             .lock()
-            .is_ok_and(|i| i.access.get(&hash(bearer)).is_some_and(|end| *end > Instant::now()))
+            .is_ok_and(|i| i.access.get(&hash(bearer)).is_some_and(|end| *end > now()))
     }
 
     fn challenge_header(&self) -> String {
         format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"", self.base)
     }
 
-    pub fn unauthorized(&self) -> Response {
-        (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, self.challenge_header())]).into_response()
+    /// `had_token` tells the app its token is stale, so it should renew it.
+    pub fn unauthorized(&self, had_token: bool) -> Response {
+        let mut challenge = self.challenge_header();
+        if had_token {
+            challenge.push_str(", error=\"invalid_token\"");
+        }
+        (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)]).into_response()
     }
 }
 
@@ -316,12 +325,19 @@ async fn token(State(auth): State<Arc<Auth>>, headers: HeaderMap, Form(form): Fo
     };
     issued.refresh.retain(|_, end| *end > now());
     issued.refresh.insert(hash(&refresh), now() + REFRESH_LIFE);
-    let saved = serde_json::to_vec(&issued.refresh).map(|b| std::fs::write(&auth.refresh_file, b));
-    if !matches!(saved, Ok(Ok(()))) {
-        eprintln!("could not save refresh tokens; the app will have to reconnect after a restart");
+    issued.access.retain(|_, end| *end > now());
+    issued.access.insert(hash(&access), now() + ACCESS_LIFE.as_secs());
+    for (name, tokens) in [("oauth-access.json", &issued.access), ("oauth-refresh.json", &issued.refresh)] {
+        let target = auth.dir.join(name);
+        let temp = auth.dir.join(format!("{name}.tmp"));
+        let saved = serde_json::to_vec(tokens)
+            .map_err(std::io::Error::other)
+            .and_then(|b| std::fs::write(&temp, b))
+            .and_then(|()| std::fs::rename(&temp, &target));
+        if let Err(e) = saved {
+            eprintln!("could not save {name} ({e}); the app will have to reconnect after a restart");
+        }
     }
-    issued.access.retain(|_, end| *end > Instant::now());
-    issued.access.insert(hash(&access), Instant::now() + ACCESS_LIFE);
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
@@ -370,7 +386,33 @@ pub fn routes(auth: Arc<Auth>) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::allowed_redirect;
+    use super::*;
+
+    #[tokio::test]
+    async fn sign_in_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("hub-oauth-{}", random().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let refresh = HashMap::from([(hash("old"), now() + 60)]);
+        std::fs::write(dir.join("oauth-refresh.json"), serde_json::to_vec(&refresh).unwrap()).unwrap();
+        let auth = Arc::new(Auth::load("https://x".into(), dir.clone()).unwrap());
+        let form = Exchange {
+            grant_type: "refresh_token".into(),
+            refresh_token: "old".into(),
+            client_id: auth.secrets.client_id.clone(),
+            client_secret: auth.secrets.client_secret.clone(),
+            code: String::new(),
+            redirect_uri: String::new(),
+            code_verifier: String::new(),
+        };
+        let answer = token(State(auth), HeaderMap::new(), Form(form)).await;
+        let body = axum::body::to_bytes(answer.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let access = body["access_token"].as_str().unwrap();
+        let restarted = Auth::load("https://x".into(), dir.clone()).unwrap();
+        assert!(restarted.accepts(access));
+        assert!(!restarted.accepts("something else"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_googles_redirects_pass() {

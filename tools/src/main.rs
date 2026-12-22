@@ -2,6 +2,7 @@
 //! sandbox in the `gemini-sandbox` WSL distro. Listens on loopback only.
 mod cleanup;
 mod delegate;
+mod host;
 mod oauth;
 mod projects;
 
@@ -29,8 +30,8 @@ use tokio::{
 
 const DISTRO: &str = "gemini-sandbox";
 const MAX_OUTPUT: usize = 100_000;
-const DEFAULT_TIMEOUT: u64 = 120;
-const MAX_TIMEOUT: u64 = 600;
+pub(crate) const DEFAULT_TIMEOUT: u64 = 120;
+pub(crate) const MAX_TIMEOUT: u64 = 600;
 
 /// At most this many sandbox commands at once.
 static SLOTS: Semaphore = Semaphore::const_new(4);
@@ -84,7 +85,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// Reads to the end but keeps only the first MAX_OUTPUT bytes.
-async fn capped(pipe: Option<impl AsyncRead + Unpin>) -> String {
+pub(crate) async fn capped(pipe: Option<impl AsyncRead + Unpin>) -> String {
     let Some(mut pipe) = pipe else {
         return String::new();
     };
@@ -241,19 +242,92 @@ struct JobId {
     job_id: u64,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HostShell {
+    /// Your agent id from the handoff, such as g2.
+    agent: String,
+    /// PowerShell script to run on the owner's Windows PC.
+    command: String,
+    /// Optional working folder on a local drive, such as G:\Repos\project.
+    cwd: Option<String>,
+    /// Seconds before the command is stopped (default 120, at most 600).
+    timeout_seconds: Option<u64>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HostBgStart {
+    /// Your agent id from the handoff, such as g2.
+    agent: String,
+    /// PowerShell script to run in the background on the owner's Windows PC.
+    command: String,
+    /// Optional working folder on a local drive, such as G:\Repos\project.
+    cwd: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HostBgStatus {
+    /// Your agent id from the handoff, such as g2.
+    agent: String,
+    /// Background job id returned by host_bg_start.
+    job_id: u64,
+    /// How many trailing lines of the job log to return (default 80, max 500).
+    tail_lines: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HostBgStop {
+    /// Your agent id from the handoff, such as g2.
+    agent: String,
+    /// Background job id returned by host_bg_start.
+    job_id: u64,
+}
+
 #[derive(Clone)]
 struct Tools {
     jobs: Arc<delegate::Jobs>,
+    host: Arc<host::Host>,
     store: Arc<projects::Store>,
     router: ToolRouter<Tools>,
 }
 
 #[tool_router]
 impl Tools {
-    #[tool(description = "Run a bash script in your sandbox. Your files live in /work and persist.")]
+    #[tool(description = "Run a bash script in your WSL sandbox. Your files live in /work and persist.")]
     async fn run_shell(&self, Parameters(p): Parameters<Shell>) -> CallToolResult {
         let seconds = p.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT);
         sandboxed(&p.agent, &["bash", "-s"], &p.command, seconds).await
+    }
+
+    #[tool(description = "Run a PowerShell command on the owner's Windows PC and wait for its output.")]
+    async fn host_shell(&self, Parameters(p): Parameters<HostShell>) -> CallToolResult {
+        if !valid_agent(&p.agent) {
+            return fail("agent must look like g1, g2, ...");
+        }
+        reply(self.host.run(&p.agent, &p.command, p.cwd.as_deref(), p.timeout_seconds).await)
+    }
+
+    #[tool(description = "Start a long-running PowerShell command in the background on the owner's Windows PC. Returns a job_id and log path immediately.")]
+    async fn host_bg_start(&self, Parameters(p): Parameters<HostBgStart>) -> CallToolResult {
+        if !valid_agent(&p.agent) {
+            return fail("agent must look like g1, g2, ...");
+        }
+        reply(self.host.start_bg(&p.agent, &p.command, p.cwd.as_deref()))
+    }
+
+    #[tool(description = "Check whether a background host job is running or exited, and tail its output log.")]
+    async fn host_bg_status(&self, Parameters(p): Parameters<HostBgStatus>) -> CallToolResult {
+        if !valid_agent(&p.agent) {
+            return fail("agent must look like g1, g2, ...");
+        }
+        reply(self.host.status_bg(p.job_id, p.tail_lines))
+    }
+
+    #[tool(description = "Stop a running background host job and its child processes.")]
+    async fn host_bg_stop(&self, Parameters(p): Parameters<HostBgStop>) -> CallToolResult {
+        if !valid_agent(&p.agent) {
+            return fail("agent must look like g1, g2, ...");
+        }
+        reply(self.host.stop_bg(p.job_id).await)
     }
 
     #[tool(description = "Create a new project folder with an empty git repository in /work.")]
@@ -375,10 +449,12 @@ fn mcp(tools: Tools, public_host: Option<String>) -> StreamableHttpService<Tools
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port: u16 = std::env::var("TOOLS_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8082);
     let expected: Arc<str> = format!("Bearer {}", load_token()?).into();
+    let data = data_dir()?;
     let tools = Tools {
-        store: Arc::new(projects::Store::new(data_dir()?.join("projects"))?),
+        store: Arc::new(projects::Store::new(data.join("projects"))?),
         router: Tools::tool_router(),
         jobs: Arc::new(delegate::Jobs::new()?),
+        host: Arc::new(host::Host::new(data.join("host-jobs"))?),
     };
 
     cleanup::daily(tools.store.clone());
@@ -416,12 +492,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
     let auth = Arc::new(oauth::Auth::load(base.clone(), exe.parent().ok_or("no exe folder")?.into())?);
     let guard = auth.clone();
-    // No command execution from the internet: a stolen login can then only touch
-    // sandbox files and project notes.
-    let mut remote = tools;
-    remote.router.remove_route("run_shell");
+    // Expose all tools (including run_shell and host PowerShell tools) on the
+    // OAuth-protected public endpoint so all five accounts can reach the PC.
     let public = axum::Router::new()
-        .nest_service("/mcp", mcp(remote, Some(host)))
+        .nest_service("/mcp", mcp(tools, Some(host)))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let auth = guard.clone();
             async move {
@@ -433,7 +507,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if token.is_some_and(|t| auth.accepts(t)) {
                     next.run(request).await
                 } else {
-                    auth.unauthorized()
+                    auth.unauthorized(token.is_some())
                 }
             }
         }))
@@ -443,7 +517,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(middleware::from_fn(|request: Request, next: Next| async move {
             let line = format!("public {} {}", request.method(), request.uri().path());
             let response = next.run(request).await;
-            println!("{line} -> {}", response.status().as_u16());
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+                % 86_400;
+            println!("{:02}:{:02}:{:02}Z {line} -> {}", secs / 3600, (secs % 3600) / 60, secs % 60, response.status().as_u16());
             response
         }));
     let public_listener = tokio::net::TcpListener::bind(("127.0.0.1", public_port)).await?;
