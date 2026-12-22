@@ -1,5 +1,6 @@
 //! MCP tools for the agents. Every tool runs inside that agent's bubblewrap
 //! sandbox in the `gemini-sandbox` WSL distro. Listens on loopback only.
+mod cleanup;
 mod delegate;
 mod oauth;
 mod projects;
@@ -379,6 +380,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         router: Tools::tool_router(),
         jobs: Arc::new(delegate::Jobs::new()?),
     };
+
+    cleanup::daily(tools.store.clone());
 
     // Local listener: the static token, loopback Host names only.
     let local = axum::Router::new()

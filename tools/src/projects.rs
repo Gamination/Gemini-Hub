@@ -14,6 +14,9 @@ pub struct Project {
     state: BTreeMap<String, String>,
     decisions: Vec<Decision>,
     handoffs: Vec<Handoff>,
+    /// Highest handoff id ever used, so cleanup never leads to a reused id.
+    #[serde(default)]
+    last_handoff: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +37,15 @@ struct Handoff {
     message: String,
     refs: Vec<String>,
     done: bool,
+    /// Unix seconds; missing on handoffs finished before cleanup existed.
+    #[serde(default)]
+    done_at: u64,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 pub struct Store {
@@ -158,7 +170,9 @@ impl Store {
             if p.handoffs.len() >= MAX_ENTRIES {
                 return Err("the handoff list is full".into());
             }
-            let entry = p.handoffs.len() as u64 + 1;
+            let used = p.handoffs.iter().map(|h| h.id).max().unwrap_or(0);
+            let entry = used.max(p.last_handoff) + 1;
+            p.last_handoff = entry;
             p.handoffs.push(Handoff {
                 id: entry,
                 from: from.to_string(),
@@ -166,9 +180,37 @@ impl Store {
                 message,
                 refs,
                 done: false,
+                done_at: 0,
             });
             Ok(format!("handoff {entry} posted to {to}"))
         })
+    }
+
+    /// Drops handoffs finished more than `age` seconds ago. State and decisions stay.
+    pub fn prune(&self, age: u64) -> Result<usize, String> {
+        let mut removed = 0;
+        let files = std::fs::read_dir(&self.dir).map_err(|e| e.to_string())?;
+        for file in files.flatten().map(|f| f.path()) {
+            let Some(id) = file.file_stem().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let cutoff = now().saturating_sub(age);
+            let stale = |h: &Handoff| h.done && h.done_at <= cutoff;
+            // Look first, so untouched projects are not rewritten.
+            if !self.with(id, false, |p| Ok(p.handoffs.iter().any(stale)))? {
+                continue;
+            }
+            removed += self.with(id, true, |p| {
+                let before = p.handoffs.len();
+                p.last_handoff = p.handoffs.iter().map(|h| h.id).fold(p.last_handoff, u64::max);
+                p.handoffs.retain(|h| !stale(h));
+                Ok(before - p.handoffs.len())
+            })?;
+        }
+        Ok(removed)
     }
 
     pub fn ack_handoff(&self, id: &str, agent: &str, handoff: u64) -> Result<String, String> {
@@ -179,6 +221,7 @@ impl Store {
                 .find(|h| h.id == handoff && h.to == agent)
                 .ok_or("no such handoff addressed to you")?;
             found.done = true;
+            found.done_at = now();
             Ok(format!("handoff {handoff} done"))
         })
     }
@@ -199,6 +242,10 @@ mod tests {
         assert!(store.ack_handoff("p", "g3", 1).is_err());
         store.ack_handoff("p", "g2", 1).unwrap();
         assert!(!store.brief("p", "g2", 0).unwrap().contains("do it"));
+        assert_eq!(store.prune(3600).unwrap(), 0);
+        assert_eq!(store.prune(0).unwrap(), 1);
+        store.post_handoff("p", "g1", "g2", "next".into(), vec![]).unwrap();
+        assert!(store.brief("p", "g2", 0).unwrap().contains("\"id\":2"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

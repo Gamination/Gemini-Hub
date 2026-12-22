@@ -18,7 +18,11 @@
   main { flex: 1; display: none; grid-template: 1fr 1fr / repeat(6, 1fr) }
   section { min-width: 0; border-left: 1px solid #444; grid-column: span 2 }
   section:nth-child(-n+2) { grid-column: span 3 }
-  header { height: 28px; line-height: 28px; padding: 0 8px; white-space: nowrap; overflow: hidden; background: #242424 }
+  header { height: 28px; display: flex; align-items: center; gap: 4px; padding: 0 4px 0 8px; white-space: nowrap; overflow: hidden; background: #242424 }
+  header span { flex: 1; overflow: hidden; text-overflow: ellipsis }
+  header button { padding: 0 8px; line-height: 20px; border-radius: 4px }
+  section.full { grid-column: 1 / -1; grid-row: 1 / -1 }
+  section.hidden { display: none }
 </style>
 <aside>
   <div id="agents"></div>
@@ -39,7 +43,7 @@
   const [token, mode] = location.hash.slice(1).split('&');
   const $ = id => document.getElementById(id);
   if (mode === 'app') document.querySelector('main').style.display = 'grid';
-  let agents = [], others = [], chosen = 0, shown = -1;
+  let agents = [], others = [], chosen = 0, shown = -1, headers = '';
 
   async function api(path, body) {
     const r = await fetch('/api/' + path, { method: path === 'state' ? 'GET' : 'POST', headers: { 'X-Token': token }, body });
@@ -49,6 +53,33 @@
   }
   const label = a => `${a.id} · ${a.account}` + (a.state === 'awake' ? '' : ` · ${a.state}`);
 
+  // Pane headers with zoom and full-size buttons. Rebuilt only on change, so a
+  // refresh never swaps a button out from under a click.
+  function drawHeaders() {
+    const key = JSON.stringify(agents.map(a => [label(a), a.zoom, a.full]));
+    if (key === headers) return;
+    headers = key;
+    const anyFull = agents.some(a => a.full);
+    document.querySelector('main').replaceChildren(...agents.map((a, i) => {
+      const s = document.createElement('section'), h = document.createElement('header'), t = document.createElement('span');
+      s.className = a.full ? 'full' : anyFull ? 'hidden' : '';
+      t.textContent = label(a) + (i ? '' : ' · orchestrator');
+      const button = (text, title, verb, body) => {
+        const b = document.createElement('button');
+        b.textContent = text;
+        b.title = title;
+        b.onclick = async () => {
+          try { await api(`${verb}/${i + 1}`, body); } catch (e) { $('note').textContent = e.message; }
+          refresh();
+        };
+        return b;
+      };
+      h.append(t, button('−', 'Zoom out', 'zoom', 'out'), button(`${a.zoom}%`, 'Reset zoom', 'zoom', 'reset'),
+        button('+', 'Zoom in', 'zoom', 'in'), button(a.full ? '🗗' : '⛶', a.full ? 'Back to all chats' : 'Full size', 'full'));
+      s.append(h);
+      return s;
+    }));
+  }
   function draw() {
     $('agents').replaceChildren(...agents.map((a, i) => {
       const b = document.createElement('button');
@@ -57,12 +88,7 @@
       b.onclick = () => { chosen = i; draw(); };
       return b;
     }));
-    document.querySelector('main').replaceChildren(...agents.map((a, i) => {
-      const s = document.createElement('section'), h = document.createElement('header');
-      h.textContent = label(a) + (i ? '' : ' · orchestrator');
-      s.append(h);
-      return s;
-    }));
+    drawHeaders();
     $('others').replaceChildren(...others.map(o => {
       const d = document.createElement('div'), live = o.seconds < 60;
       const when = live ? 'working' : o.seconds < 3600 ? `${Math.floor(o.seconds / 60)} min ago` : `${Math.floor(o.seconds / 3600)} h ago`;

@@ -1,16 +1,18 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window
 // Five Gemini panes (2 on top, 3 below) beside the board. Each account name in
 // accounts.txt gets its own login; panes with the same name share it.
 // Agent g1 is the orchestrator, g2..g5 are subagents.
 mod activity;
 mod board;
+mod notify;
 
 use board::Command;
 use std::path::Path;
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    window::{Window, WindowBuilder},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    window::{UserAttentionType, Window, WindowBuilder},
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
 use windows_core::Interface;
@@ -21,6 +23,29 @@ const TOP: usize = 2;
 const HEADER: f64 = 28.0;
 const SIDE: f64 = 260.0; // keep equal to the aside width in board.html
 const HOME: &str = "https://gemini.google.com/app";
+
+/// Ctrl + scroll and Ctrl + plus, minus or 0 in a pane. They go through the hub,
+/// so the header shows the level and it is remembered.
+const ZOOM_KEYS: &str = r#"(() => {
+  let last = 0;
+  const send = (event, way) => {
+    event.preventDefault();
+    window.ipc.postMessage('zoom ' + way);
+  };
+  addEventListener('wheel', e => {
+    if (!e.ctrlKey || !e.deltaY) return;
+    e.preventDefault();
+    // One step per notch; touchpads send many small events.
+    if (Date.now() - last < 80) return;
+    last = Date.now();
+    send(e, e.deltaY < 0 ? 'in' : 'out');
+  }, { capture: true, passive: false });
+  addEventListener('keydown', e => {
+    if (!e.ctrlKey || e.altKey) return;
+    const way = { '+': 'in', '=': 'in', '-': 'out', '_': 'out', '0': 'reset' }[e.key];
+    if (way) send(e, way);
+  }, true);
+})();"#;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -33,13 +58,20 @@ struct Pane {
     name: String,
     url: String,
     state: State,
+    zoom: f64,
     view: Option<WebView>,
 }
 
 /// Position of a pane's page (below its header) in logical pixels.
 /// `css` is the size of one board-page pixel in window pixels (Windows text size).
-fn bounds(i: usize, width: f64, height: f64, css: f64) -> Rect {
+fn bounds(i: usize, width: f64, height: f64, css: f64, full: bool) -> Rect {
     let (side, header) = (SIDE * css, HEADER * css);
+    if full {
+        return Rect {
+            position: LogicalPosition::new(side, header).into(),
+            size: LogicalSize::new((width - side).max(0.0), (height - header).max(0.0)).into(),
+        };
+    }
     let (row, col, cols) = if i < TOP {
         (0.0, i, TOP)
     } else {
@@ -56,15 +88,39 @@ fn logical_size(window: &Window) -> LogicalSize<f64> {
     window.inner_size().to_logical(window.scale_factor())
 }
 
-fn open_pane(window: &Window, context: &mut WebContext, i: usize, pane: &Pane, css: f64) -> wry::Result<WebView> {
+fn open_pane(
+    window: &Window,
+    context: &mut WebContext,
+    events: &EventLoopProxy<Command>,
+    i: usize,
+    pane: &Pane,
+    css: f64,
+) -> wry::Result<WebView> {
+    let events = events.clone();
     // WebView2 profile names are limited, so keep letters and digits only.
     let profile: String = pane.name.chars().filter(char::is_ascii_alphanumeric).collect();
     let size = logical_size(window);
-    WebViewBuilder::new_with_web_context(context)
+    let view = WebViewBuilder::new_with_web_context(context)
         .with_profile_name(if profile.is_empty() { format!("pane{i}") } else { profile })
         .with_url(&pane.url)
-        .with_bounds(bounds(i, size.width, size.height, css))
-        .build_as_child(window)
+        .with_initialization_script(notify::WATCH)
+        .with_initialization_script(ZOOM_KEYS)
+        .with_ipc_handler(move |request| {
+            // All a page can ask for: a zoom step, or (Gemini only) a "finished" notice.
+            let (verb, body) = match request.body().as_str() {
+                "done" if request.uri().host() == Some("gemini.google.com") => ("done", ""),
+                "zoom in" => ("zoom", "in"),
+                "zoom out" => ("zoom", "out"),
+                "zoom reset" => ("zoom", "reset"),
+                _ => return,
+            };
+            let (reply, _) = std::sync::mpsc::channel();
+            let _ = events.send_event(Command { verb: verb.into(), pane: i, body: body.into(), reply });
+        })
+        .with_bounds(bounds(i, size.width, size.height, css, false))
+        .build_as_child(window)?;
+    view.zoom(pane.zoom)?;
+    Ok(view)
 }
 
 fn sleep(view: &WebView) -> Result<(), Box<dyn std::error::Error>> {
@@ -93,13 +149,19 @@ fn paste_script(text: &str) -> String {
     )
 }
 
-fn place(window: &Window, panes: &[Pane], css: f64) {
+/// Sizes every pane and shows the awake ones, or only the full-size one.
+fn place(window: &Window, panes: &[Pane], css: f64, full: Option<usize>) {
     let size = logical_size(window);
     for (i, pane) in panes.iter().enumerate() {
         if let Some(view) = &pane.view {
-            let _ = view.set_bounds(bounds(i, size.width, size.height, css));
+            let _ = view.set_bounds(bounds(i, size.width, size.height, css, full == Some(i)));
+            let _ = view.set_visible(pane.state == State::Awake && full.is_none_or(|f| f == i));
         }
     }
+}
+
+fn zoom_file(dir: &Path) -> std::path::PathBuf {
+    dir.join("zoom.txt")
 }
 
 fn handoff_file(dir: &Path, pane: usize) -> std::path::PathBuf {
@@ -114,7 +176,7 @@ fn projects_dir(exe_dir: &Path) -> std::path::PathBuf {
         .join("projects")
 }
 
-fn state_json(dir: &Path, panes: &[Pane]) -> String {
+fn state_json(dir: &Path, panes: &[Pane], full: Option<usize>) -> String {
     let projects = projects_dir(dir);
     let agents: Vec<_> = panes
         .iter()
@@ -123,6 +185,8 @@ fn state_json(dir: &Path, panes: &[Pane]) -> String {
             serde_json::json!({
                 "id": format!("g{}", i + 1),
                 "account": p.name,
+                "zoom": (p.zoom * 100.0).round(),
+                "full": full == Some(i),
                 "state": (["awake", "asleep", "unloaded"][p.state as usize]),
                 "handoff": std::fs::read_to_string(handoff_file(dir, i)).unwrap_or_default(),
                 "inbox": activity::inbox(&projects, &format!("g{}", i + 1)),
@@ -139,19 +203,21 @@ fn handle(
     context: &mut WebContext,
     panes: &mut [Pane],
     css: &mut f64,
+    full: &mut Option<usize>,
+    events: &EventLoopProxy<Command>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Command { verb, pane: i, body, reply } = command;
     let ok = |text: String| {
         let _ = reply.send((200, text));
     };
     if verb == "state" {
-        ok(state_json(dir, panes));
+        ok(state_json(dir, panes, *full));
         return Ok(());
     }
     if verb == "scale" {
         let ratio: f64 = body.parse()?;
         *css = (ratio / window.scale_factor()).clamp(0.5, 3.0);
-        place(window, panes, *css);
+        place(window, panes, *css, *full);
         ok(String::new());
         return Ok(());
     }
@@ -168,12 +234,15 @@ fn handle(
                 _ => State::Awake,
             };
             if wanted == State::Unloaded {
+                if *full == Some(i) {
+                    *full = None;
+                }
                 if let Some(view) = pane.view.take() {
                     pane.url = view.url().unwrap_or_else(|_| HOME.into());
                 }
             } else {
                 if pane.view.is_none() {
-                    pane.view = Some(open_pane(window, context, i, pane, *css)?);
+                    pane.view = Some(open_pane(window, context, events, i, pane, *css)?);
                 }
                 let view = pane.view.as_ref().ok_or("no view")?;
                 if wanted == State::Asleep {
@@ -184,13 +253,33 @@ fn handle(
             }
             pane.state = wanted;
         }
+        "zoom" => {
+            pane.zoom = match body.as_str() {
+                "in" => pane.zoom + 0.1,
+                "out" => pane.zoom - 0.1,
+                _ => 1.0,
+            }
+            .clamp(0.4, 2.0);
+            if let Some(view) = &pane.view {
+                view.zoom(pane.zoom)?;
+            }
+            let levels: Vec<String> = panes.iter().map(|p| format!("{:.1}", p.zoom)).collect();
+            std::fs::write(zoom_file(dir), levels.join("\n"))?;
+        }
+        "done" => {
+            let who = if i == 0 { "Orchestrator" } else { "Chat" };
+            let title = format!("{who} g{} finished", i + 1);
+            window.request_user_attention(Some(UserAttentionType::Informational));
+            notify::toast(&title, &format!("{} has finished its turn.", pane.name))?;
+        }
+        "full" => *full = if *full == Some(i) { None } else { Some(i) },
         "send" => {
             let text = std::fs::read_to_string(handoff_file(dir, i)).unwrap_or_default();
             if text.trim().is_empty() {
                 return Err("write a handoff first".into());
             }
             if pane.view.is_none() {
-                pane.view = Some(open_pane(window, context, i, pane, *css)?);
+                pane.view = Some(open_pane(window, context, events, i, pane, *css)?);
                 pane.state = State::Awake;
                 return Err("that chat was unloaded. It is loading now; send again shortly".into());
             }
@@ -198,15 +287,21 @@ fn handle(
             view.set_visible(true)?;
             pane.state = State::Awake;
             view.focus()?;
+            // The user presses Enter in this chat, so it must not stay hidden.
+            if full.is_some_and(|f| f != i) {
+                *full = Some(i);
+            }
             let reply = reply.clone();
             view.evaluate_script_with_callback(&paste_script(&text), move |result| {
                 let status = if result == "\"ok\"" { 200 } else { 409 };
                 let _ = reply.send((status, result.trim_matches('"').to_string()));
             })?;
+            place(window, panes, *css, *full);
             return Ok(()); // the page's callback answers
         }
         _ => return Err("unknown command".into()),
     }
+    place(window, panes, *css, *full);
     ok(String::new());
     Ok(())
 }
@@ -219,11 +314,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let names = std::fs::read_to_string(&accounts)?;
     let mut names = names.lines().map(str::trim).filter(|l| !l.is_empty());
+    let zooms = std::fs::read_to_string(zoom_file(&dir)).unwrap_or_default();
+    let mut zooms = zooms.lines().map(|l| l.trim().parse::<f64>().unwrap_or(1.0).clamp(0.4, 2.0));
     let mut panes: Vec<Pane> = (0..PANES)
         .map(|i| Pane {
             name: names.next().map_or(format!("pane{i}"), String::from),
             url: HOME.into(),
             state: State::Awake,
+            zoom: zooms.next().unwrap_or(1.0),
             view: None,
         })
         .collect();
@@ -236,6 +334,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let event_loop = EventLoopBuilder::<Command>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    let events = event_loop.create_proxy();
+    notify::register();
     board::serve(port, token, move |c| proxy.send_event(c).is_ok())?;
     std::fs::write(dir.join("board-url.txt"), &board_url)?;
     let window = WindowBuilder::new()
@@ -251,21 +351,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_navigation_handler(move |url| url.starts_with(&home))
         .build(&window)?;
     for (i, pane) in panes.iter_mut().enumerate() {
-        pane.view = Some(open_pane(&window, &mut context, i, pane, 1.0)?);
+        pane.view = Some(open_pane(&window, &mut context, &events, i, pane, 1.0)?);
     }
 
     let mut css = 1.0;
+    let mut full = None;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(command) => {
                 let reply = command.reply.clone();
-                if let Err(e) = handle(command, &dir, &window, &mut context, &mut panes, &mut css) {
+                if let Err(e) = handle(command, &dir, &window, &mut context, &mut panes, &mut css, &mut full, &events) {
                     let _ = reply.send((409, e.to_string()));
                 }
             }
             Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
-                place(&window, &panes, css);
+                place(&window, &panes, css, full);
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 *control_flow = ControlFlow::Exit

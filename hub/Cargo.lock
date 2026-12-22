@@ -894,6 +894,7 @@ dependencies = [
  "tao",
  "tiny_http",
  "webview2-com",
+ "windows",
  "windows-core",
  "wry",
 ]
