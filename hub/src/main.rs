@@ -4,6 +4,7 @@
 // Agent g1 is the orchestrator, g2..g5 are subagents.
 mod activity;
 mod board;
+mod chime;
 mod notify;
 
 use board::Command;
@@ -23,6 +24,8 @@ const TOP: usize = 2;
 const HEADER: f64 = 28.0;
 const SIDE: f64 = 260.0; // keep equal to the aside width in board.html
 const HOME: &str = "https://gemini.google.com/app";
+/// Painted before a page draws, instead of WebView2's white. Same as the board.
+const DARK: (u8, u8, u8, u8) = (0x1b, 0x1b, 0x1b, 255);
 
 /// Ctrl + scroll and Ctrl + plus, minus or 0 in a pane. They go through the hub,
 /// so the header shows the level and it is remembered.
@@ -103,6 +106,7 @@ fn open_pane(
     let view = WebViewBuilder::new_with_web_context(context)
         .with_profile_name(if profile.is_empty() { format!("pane{i}") } else { profile })
         .with_url(&pane.url)
+        .with_background_color(DARK)
         .with_initialization_script(notify::WATCH)
         .with_initialization_script(ZOOM_KEYS)
         .with_ipc_handler(move |request| {
@@ -270,6 +274,9 @@ fn handle(
             let who = if i == 0 { "Orchestrator" } else { "Chat" };
             let title = format!("{who} g{} finished", i + 1);
             window.request_user_attention(Some(UserAttentionType::Informational));
+            if !chime::play() {
+                eprintln!("could not play the chime");
+            }
             notify::toast(&title, &format!("{} has finished its turn.", pane.name))?;
         }
         "full" => *full = if *full == Some(i) { None } else { Some(i) },
@@ -341,6 +348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let window = WindowBuilder::new()
         .with_title("Gemini hub")
         .with_inner_size(LogicalSize::new(1600.0, 900.0))
+        .with_background_color(DARK)
         .build(&event_loop)?;
     let mut context = WebContext::new(Some(dir.join("webview-data")));
 
@@ -348,6 +356,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let home = format!("http://127.0.0.1:{port}/");
     let _board = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(format!("{board_url}&app"))
+        .with_background_color(DARK)
         .with_navigation_handler(move |url| url.starts_with(&home))
         .build(&window)?;
     for (i, pane) in panes.iter_mut().enumerate() {

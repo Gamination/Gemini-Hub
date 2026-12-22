@@ -11,7 +11,8 @@
   #agents button.on { border-color: #6ea8fe }
   textarea { flex: 1; min-height: 120px; resize: none }
   #inbox button { display: block; width: 100%; text-align: left; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-  #others div { color: #999; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  #others div { color: #ccc; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  #others small { display: block; color: #888 }
   #others div.live { color: #7ee787 }
   #send { background: #1f4b8e }
   #note { min-height: 2.6em; color: #999 }
@@ -92,7 +93,10 @@
     $('others').replaceChildren(...others.map(o => {
       const d = document.createElement('div'), live = o.seconds < 60;
       const when = live ? 'working' : o.seconds < 3600 ? `${Math.floor(o.seconds / 60)} min ago` : `${Math.floor(o.seconds / 3600)} h ago`;
-      d.textContent = `${o.tool} · ${o.name} · ${when}`;
+      const about = document.createElement('small');
+      about.textContent = `${o.tool} · ${when}`;
+      d.title = o.name;
+      d.append(o.name, about);
       d.className = live ? 'live' : '';
       return d;
     }));

@@ -3,7 +3,7 @@
 //! Read-only; nothing in those tools needs configuring.
 use std::{
     fs,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -34,6 +34,43 @@ fn folder(file: &Path) -> Option<String> {
     cwd.rsplit(['\\', '/']).find(|part| !part.is_empty()).map(String::from)
 }
 
+/// The JSON string that follows `key` (given with its quotes and colon).
+fn string_after(text: &str, key: &str) -> Option<String> {
+    let rest = &text[text.find(key)? + key.len()..];
+    serde_json::Deserializer::from_str(rest).into_iter::<String>().next()?.ok()
+}
+
+/// First line of a prompt or title, short enough for the sidebar.
+fn short(text: &str) -> Option<String> {
+    let text = text.replace("<USER_REQUEST>", "");
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(line.chars().take(80).collect())
+}
+
+/// A readable name for a session: Claude's chat title (near the end of its
+/// file), or else the prompt that Pi or Antigravity was first given.
+fn chat_title(tool: &str, file: &Path) -> Option<String> {
+    let mut file = fs::File::open(file).ok()?;
+    if tool == "Claude" {
+        let length = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(256 * 1024))).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.take(256 * 1024).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let found = match tool {
+        // Titles are written again and again; the last one is current.
+        "Claude" => ["\"customTitle\":", "\"aiTitle\":", "\"lastPrompt\":"]
+            .iter()
+            .find_map(|key| text.rfind(key).and_then(|at| string_after(&text[at..], key))),
+        "Pi" => text
+            .find("\"role\":\"user\"")
+            .and_then(|at| string_after(&text[at..], "\"text\":")),
+        _ => string_after(&text, "\"content\":"),
+    };
+    short(&found?)
+}
+
 pub fn sessions() -> Vec<Value> {
     let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
         return Vec::new();
@@ -55,13 +92,13 @@ pub fn sessions() -> Vec<Value> {
         }
     }
     found.sort_by_key(|(age, ..)| *age);
-    // Newest session per folder, and only a few per tool so none crowds out the rest.
+    // Newest session per title, and only a few per tool so none crowds out the rest.
     let mut listed: Vec<(&str, String, u64)> = Vec::new();
     for (age, tool, file) in found {
         if listed.iter().filter(|l| l.0 == tool).count() >= PER_TOOL {
             continue;
         }
-        let name = folder(&file).unwrap_or_else(|| {
+        let name = chat_title(tool, &file).or_else(|| folder(&file)).unwrap_or_else(|| {
             // Antigravity records no folder: show the start of the chat id.
             let chat = file.ancestors().nth(3).and_then(Path::file_name);
             chat.map(|n| n.to_string_lossy().chars().take(8).collect())
@@ -96,4 +133,29 @@ pub fn inbox(projects: &Path, agent: &str) -> Vec<Value> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_from_each_tool() {
+        let file = std::env::temp_dir().join(format!("hub-title-{}.jsonl", std::process::id()));
+        let title = |tool, text: &str| {
+            fs::write(&file, text).unwrap();
+            chat_title(tool, &file)
+        };
+        let claude = r#"{"lastPrompt":"do it"}
+{"customTitle":"Old"}
+{"customTitle":"New \"name\""}"#;
+        assert_eq!(title("Claude", claude).as_deref(), Some("New \"name\""));
+        assert_eq!(title("Claude", r#"{"lastPrompt":"do it"}"#).as_deref(), Some("do it"));
+        let agy = r#"{"content":"<USER_REQUEST>\nFix the bug\n</USER_REQUEST>"}"#;
+        assert_eq!(title("agy", agy).as_deref(), Some("Fix the bug"));
+        let pi = r#"{"message":{"role":"user","content":[{"type":"text","text":"hello\nmore"}]}}"#;
+        assert_eq!(title("Pi", pi).as_deref(), Some("hello"));
+        assert_eq!(title("agy", "not json"), None);
+        fs::remove_file(&file).unwrap();
+    }
 }

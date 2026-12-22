@@ -1,4 +1,4 @@
-//! Windows toast (with the system sound) when a chat finishes replying.
+//! Silent Windows toast (the sound is chime.rs) when a chat finishes replying.
 use std::{os::windows::process::CommandExt, process::Command};
 
 use windows::{
@@ -42,7 +42,7 @@ fn escape(text: &str) -> String {
 pub fn toast(title: &str, body: &str) -> windows::core::Result<()> {
     let xml = XmlDocument::new()?;
     xml.LoadXml(&HSTRING::from(format!(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual><audio silent=\"true\"/></toast>",
         escape(title),
         escape(body)
     )))?;
