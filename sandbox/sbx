@@ -1,0 +1,45 @@
+#!/bin/sh
+# Run a command inside one agent's sandbox:  sbx g2 [command...]
+# The agent sees its own folder as /work, a read-only system, and nothing else.
+set -eu
+
+case "${1:-}" in
+  g[1-9] | g[1-9][0-9]) agent=$1 ;;
+  *) echo "usage: sbx g<number> [command...]" >&2; exit 2 ;;
+esac
+shift
+[ $# -gt 0 ] || set -- bash
+
+work=/srv/agents/$agent
+mkdir -p -m 700 "$work"
+
+# SBX_NET=off cuts the network. It is on by default so agents can fetch packages;
+# sbx-firewall keeps it off private networks. No firewall means no network.
+net=--share-net
+[ "${SBX_NET:-on}" = off ] && net=
+if [ -n "$net" ]; then
+  # The boot command may still be running right after the VM starts.
+  tries=0
+  while [ ! -e /run/sbx-firewall ] && [ "$tries" -lt 50 ]; do
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  if [ ! -e /run/sbx-firewall ]; then
+    echo "sbx: firewall not loaded, running without network" >&2
+    net=
+  fi
+fi
+
+# ponytail: process and file-size limits only; per-sandbox RAM caps need cgroups.
+exec prlimit --nproc=512 --nofile=1024 --fsize=2147483648 -- \
+  bwrap --unshare-all $net --die-with-parent --new-session --clearenv \
+  --ro-bind /usr /usr \
+  --symlink usr/bin /bin --symlink usr/sbin /sbin \
+  --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+  --ro-bind /etc /etc \
+  --ro-bind-try /mnt/wsl/resolv.conf /mnt/wsl/resolv.conf \
+  --proc /proc --dev /dev --tmpfs /tmp \
+  --bind "$work" /work --chdir /work \
+  --setenv HOME /work --setenv TERM xterm \
+  --setenv PATH /work/.local/bin:/usr/local/bin:/usr/bin:/bin \
+  -- "$@"

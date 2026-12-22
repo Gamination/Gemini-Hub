@@ -1,0 +1,11 @@
+[package]
+name = "signin-test"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tao = "0.38"
+wry = "0.58"
+
+[profile.release]
+strip = true

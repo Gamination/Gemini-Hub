@@ -1,0 +1,29 @@
+#!/bin/sh
+# Keeps sandboxes off private networks (home LAN, this PC, tailnet, Docker).
+# Run as root at boot from /etc/wsl.conf. All WSL distros share one network, so
+# the rules match only the sandbox user's id.
+set -eu
+umask 022
+uid=47000
+ok=/run/sbx-firewall
+rm -f "$ok"
+
+# Name lookups may go to the WSL resolver even though its address is private.
+dns=$(awk '$1 == "nameserver" && $2 !~ /:/ { printf "%s, ", $2 }' /etc/resolv.conf)
+
+nft -f - <<EOF
+table inet sbx
+delete table inet sbx
+table inet sbx {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    meta skuid != $uid accept
+    ${dns:+ip daddr { $dns\} meta l4proto { tcp, udp\} th dport 53 accept}
+    ip daddr 127.0.0.0/8 accept
+    ip6 daddr ::1 accept
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } reject
+    meta nfproto ipv6 reject
+  }
+}
+EOF
+touch "$ok"

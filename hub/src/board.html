@@ -1,0 +1,110 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'">
+<title>Gemini hub board</title>
+<style>
+  body { margin: 0; height: 100vh; display: flex; background: #111; color: #ddd; font: 13px 'Segoe UI' }
+  aside { width: 260px; flex: none; display: flex; flex-direction: column; gap: 8px; padding: 8px; box-sizing: border-box; background: #191919; overflow-y: auto }
+  button, textarea { font: inherit; color: inherit; background: #2a2a2a; border: 1px solid #444; border-radius: 6px; padding: 5px 8px }
+  #agents button { display: block; width: 100%; text-align: left; margin-bottom: 4px }
+  #agents button.sub { width: calc(100% - 16px); margin-left: 16px }
+  #agents button.on { border-color: #6ea8fe }
+  textarea { flex: 1; min-height: 120px; resize: none }
+  #inbox button { display: block; width: 100%; text-align: left; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  #others div { color: #999; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  #others div.live { color: #7ee787 }
+  #send { background: #1f4b8e }
+  #note { min-height: 2.6em; color: #999 }
+  main { flex: 1; display: none; grid-template: 1fr 1fr / repeat(6, 1fr) }
+  section { min-width: 0; border-left: 1px solid #444; grid-column: span 2 }
+  section:nth-child(-n+2) { grid-column: span 3 }
+  header { height: 28px; line-height: 28px; padding: 0 8px; white-space: nowrap; overflow: hidden; background: #242424 }
+</style>
+<aside>
+  <div id="agents"></div>
+  <b id="who"></b>
+  <div id="inbox"></div>
+  <textarea id="text" placeholder="Handoff prompt for this agent"></textarea>
+  <button id="send">Send handoff</button>
+  <button id="save">Save only</button>
+  <button id="sleep">Sleep / wake</button>
+  <button id="unload">Unload / load</button>
+  <div id="note"></div>
+  <b>Other agents (last 24 h)</b>
+  <div id="others"></div>
+</aside>
+<main></main>
+<script>
+  // Address is /#token, or /#token&app inside the hub window (which shows pane headers).
+  const [token, mode] = location.hash.slice(1).split('&');
+  const $ = id => document.getElementById(id);
+  if (mode === 'app') document.querySelector('main').style.display = 'grid';
+  let agents = [], others = [], chosen = 0, shown = -1;
+
+  async function api(path, body) {
+    const r = await fetch('/api/' + path, { method: path === 'state' ? 'GET' : 'POST', headers: { 'X-Token': token }, body });
+    const text = await r.text();
+    if (!r.ok) throw new Error(text);
+    return text;
+  }
+  const label = a => `${a.id} · ${a.account}` + (a.state === 'awake' ? '' : ` · ${a.state}`);
+
+  function draw() {
+    $('agents').replaceChildren(...agents.map((a, i) => {
+      const b = document.createElement('button');
+      b.textContent = (i ? '' : '★ Orchestrator · ') + label(a) + (a.inbox.length ? ` · ${a.inbox.length} new` : '');
+      b.className = (i ? 'sub' : '') + (i === chosen ? ' on' : '');
+      b.onclick = () => { chosen = i; draw(); };
+      return b;
+    }));
+    document.querySelector('main').replaceChildren(...agents.map((a, i) => {
+      const s = document.createElement('section'), h = document.createElement('header');
+      h.textContent = label(a) + (i ? '' : ' · orchestrator');
+      s.append(h);
+      return s;
+    }));
+    $('others').replaceChildren(...others.map(o => {
+      const d = document.createElement('div'), live = o.seconds < 60;
+      const when = live ? 'working' : o.seconds < 3600 ? `${Math.floor(o.seconds / 60)} min ago` : `${Math.floor(o.seconds / 3600)} h ago`;
+      d.textContent = `${o.tool} · ${o.name} · ${when}`;
+      d.className = live ? 'live' : '';
+      return d;
+    }));
+    const a = agents[chosen];
+    if (!a) return;
+    $('who').textContent = 'Handoff for ' + a.id;
+    // Handoffs other agents posted: click one to load it, then Send.
+    $('inbox').replaceChildren(...a.inbox.map(m => {
+      const b = document.createElement('button');
+      b.textContent = `From ${m.from} (${m.project}): ${m.message}`;
+      b.title = m.message;
+      b.onclick = () => {
+        const refs = m.refs.length ? `\nRead first: ${m.refs.join(', ')}` : '';
+        $('text').value = `You are agent ${a.id}. Handoff from ${m.from} in project "${m.project}":\n${m.message}${refs}\n` +
+          `When done, call ack_handoff(project_id="${m.project}", agent="${a.id}", handoff_id=${m.id}).`;
+      };
+      return b;
+    }));
+    // Never overwrite what is being typed: load the text only when the agent changes.
+    if (shown !== chosen) { $('text').value = a.handoff; shown = chosen; }
+  }
+  async function refresh() {
+    try { ({ agents, others } = JSON.parse(await api('state'))); draw(); }
+    catch (e) { $('note').textContent = 'Board offline or wrong token: ' + e.message; }
+  }
+  async function run(steps, done) {
+    try { for (const [verb, body] of steps) await api(`${verb}/${chosen + 1}`, body); $('note').textContent = done; }
+    catch (e) { $('note').textContent = e.message; }
+    refresh();
+  }
+  $('send').onclick = () => run([['handoff', $('text').value], ['send']], 'Pasted. Click in that chat and press Enter.');
+  $('save').onclick = () => run([['handoff', $('text').value]], 'Saved.');
+  $('sleep').onclick = () => run([['sleep']], '');
+  $('unload').onclick = () => run([['unload']], '');
+  // The window places the chat panes, so it needs this page's real pixel scale.
+  const report = () => mode === 'app' && api('scale', String(devicePixelRatio)).catch(() => {});
+  addEventListener('resize', report);
+  report();
+  refresh();
+  setInterval(refresh, 2000);
+</script>
