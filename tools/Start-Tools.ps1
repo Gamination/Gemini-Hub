@@ -12,8 +12,8 @@ if ($Uninstall) {
 }
 if ($Install) {
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-    $shortcut.TargetPath = "powershell.exe"
-    $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    $shortcut.TargetPath = "conhost.exe"
+    $shortcut.Arguments = "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
     $shortcut.WindowStyle = 7  # minimised
     $shortcut.Save()
     "will start at sign-in: $link"

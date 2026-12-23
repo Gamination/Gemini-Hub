@@ -8,7 +8,7 @@ mod chime;
 mod notify;
 
 use board::Command;
-use std::{net::TcpStream, os::windows::process::CommandExt, path::Path, process::Command as Process, time::Duration};
+use std::{net::TcpStream, os::windows::process::CommandExt, path::Path, process::{Command as Process, Stdio}, time::Duration};
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
@@ -175,7 +175,7 @@ fn log_hub(dir: &Path, message: &str) {
     }
 }
 
-/// Opens the tool server in its own minimised window whenever nothing answers
+/// Starts the tool server with no window whenever nothing answers
 /// on its public port, so closing the hub leaves it running. Start-Tools.ps1
 /// lets only one copy run.
 fn keep_tools_running(exe_dir: &Path) {
@@ -191,12 +191,14 @@ fn keep_tools_running(exe_dir: &Path) {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
             let launch = |flags: u32| {
-                Process::new("cmd.exe")
-                    .args(["/c", "start", "Gemini Hub tools", "/min"])
-                    .args(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                Process::new("powershell.exe")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
                     .arg(&script)
                     .creation_flags(flags)
-                    .status()
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn() // the script runs as long as the server does
             };
             let started = launch(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
                 .or_else(|_| launch(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP));
